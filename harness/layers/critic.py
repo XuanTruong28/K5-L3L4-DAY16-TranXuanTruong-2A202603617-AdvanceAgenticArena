@@ -79,16 +79,46 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+        observed = ctx.observed_text
+        kept = []
+        for claim in claims:
+            text = claim.get("text") if isinstance(claim, dict) else None
+            if not isinstance(text, str) or not text:
+                continue
+            if text in observed:
+                kept.append(claim)
+                continue
+            split = self._split_claim(ctx, text, observed)
+            if split:
+                kept.extend(split)
+                report["abstain"] = True
+        report["claims"] = kept
+        report["citations"] = sorted({c["doc_id"] for c in kept
+                                      if isinstance(c.get("doc_id"), str) and c["doc_id"]})
+        if not kept:
+            report["abstain"] = True
+            report["answer"] = "Không đủ căn cứ để trả lời từ bằng chứng đã quan sát."
+        return report
+
+    @staticmethod
+    def _split_claim(ctx, text, observed):
+        if ctx.corpus is None:
+            return []
+        docs = [doc for doc in ctx.corpus.docs if doc.body and doc.body in observed]
+        start = 0
+        while (position := text.find(" và ", start)) != -1:
+            left, right = text[:position], text[position + len(" và "):]
+            if left and right and left in observed and right in observed:
+                left_sources = [doc for doc in docs if any(left in line for line in doc.body.splitlines())]
+                right_sources = [doc for doc in docs if any(right in line for line in doc.body.splitlines())]
+                for first in left_sources:
+                    for second in right_sources:
+                        if first.doc_id != second.doc_id:
+                            return [{"text": left, "doc_id": first.doc_id},
+                                    {"text": right, "doc_id": second.doc_id}]
+            # Adjacent conjunctions can share a space: " và và ".
+            start = position + 1
+        return []
